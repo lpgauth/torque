@@ -1763,6 +1763,26 @@ where
         Ok((start, status))
     }
 
+    /// Skips one value without validating it. A string or a number that
+    /// starts at the cursor is scanned in the caller's frame: most skipped
+    /// members are short scalars, and the call into `skip_one_value_at` with
+    /// its dispatch cost more than their scan.
+    #[inline(always)]
+    pub(crate) fn skip_one_unchecked(&mut self, depth: usize) -> Result<()> {
+        match self.read.peek() {
+            Some(b'"') => {
+                self.read.eat(1);
+                // SAFETY: the reader is just past the string's opening quote.
+                unsafe { self.skip_string_unchecked() }.map(|_| ())
+            }
+            Some(b'-' | b'0'..=b'9') => {
+                self.read.eat(1);
+                self.skip_number_unsafe()
+            }
+            _ => self.skip_one_value_at(false, depth).map(|_| ()),
+        }
+    }
+
     /// Skips one value and returns its bytes.
     pub(crate) fn skip_one_at(
         &mut self,

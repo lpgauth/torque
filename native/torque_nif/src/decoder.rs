@@ -1,18 +1,19 @@
 use crate::atoms;
 use crate::native_decode::{
-    self, builder_error_term, with_term_builder, BinaryKeys, Floats, ObjectKeys, Strings,
+    self, builder_error_term, release, with_term_builder, BinaryKeys, Floats, ObjectKeys, Strings,
     TermBuilder,
 };
 use crate::nif_util::{make_list, make_tuple2, timeslice_percent, REDUCTION_COUNT};
 use crate::types::{value_to_term, MAX_DEPTH};
 use crate::{CompiledPaths, ParsedDocument, PathSeg};
-use rustler::sys::{enif_make_list_cell, enif_make_sub_binary, ERL_NIF_TERM};
+use rustler::sys::{enif_make_sub_binary, ERL_NIF_TERM};
 use rustler::{
     schedule, Atom, Binary, Encoder, Env, ListIterator, NewBinary, NifResult, ResourceArc, Term,
 };
-use sonic_rs::extract::{Extracted, Keys, Seg, Validate};
+use sonic_rs::extract::{Extracted, Keys, Repeat, Results, Seg, Validate};
 use sonic_rs::{JsonContainerTrait, JsonValueTrait};
 use std::borrow::Cow;
+use std::cell::RefCell;
 
 const GET_MANY_STACK: usize = 64;
 
@@ -548,13 +549,14 @@ fn extract_compiled<'a>(
     acc.into_list(env)
 }
 
-/// Builds a string term, borrowing from `input` when requested and safe.
+/// Builds the term of a string that lies in `input`, borrowing it when
+/// requested and safe.
 #[inline]
 fn extracted_str_term(
     env: Env,
     input_term: ERL_NIF_TERM,
     input: &[u8],
-    s: &str,
+    s: &[u8],
     borrow: bool,
 ) -> ERL_NIF_TERM {
     // ERTS copies a slice this short onto the heap anyway, so building the
@@ -573,7 +575,7 @@ fn extracted_str_term(
         }
     }
     let mut binary = NewBinary::new(env, s.len());
-    binary.as_mut_slice().copy_from_slice(s.as_bytes());
+    binary.as_mut_slice().copy_from_slice(s);
     let term: Term = binary.into();
     term.as_c_arg()
 }
@@ -607,8 +609,7 @@ const BORROW_INPUT_FRACTION: usize = 4;
 /// span.
 ///
 /// `borrowed_len` is called only for an input large enough for the answer to
-/// depend on it, so the request-shaped documents this path is tuned on never
-/// walk their results twice.
+/// depend on it. A smaller input's strings become terms as they are parsed.
 #[inline]
 fn borrow_input(input_len: usize, borrowed_len: impl FnOnce() -> usize) -> bool {
     input_len <= BORROW_ANY_INPUT
@@ -619,33 +620,174 @@ fn borrow_input(input_len: usize, borrowed_len: impl FnOnce() -> usize) -> bool 
 /// container by its span. See `NODES_PER_REDUCTION`.
 const BYTES_PER_NODE: usize = 8;
 
-/// Re-parses the selected containers with copied strings, returning each one's
-/// term by root index. Containers are built before the batch knows whether it
-/// may borrow. The answer is no when their spans total under a quarter of the
-/// input, or when a duplicate key dropped members from one; selected
-/// containers never nest, so this parse covers at most the input again. A
-/// repeated path shares its first occurrence's root, so it is skipped.
+/// A selected value whose term waits for the walk to end.
+#[derive(Clone, Copy)]
+enum Pending {
+    /// A string, `len` bytes of the input from `start`, until the batch knows
+    /// whether it may borrow the input.
+    Str { start: usize, len: usize },
+    /// A container, until the builder that holds its term is free again. It
+    /// is the builder's `root`-th document and spans `start..end` of the
+    /// input.
+    Container {
+        root: usize,
+        start: usize,
+        end: usize,
+    },
+}
+
+/// A [`Pending`] value and the slot it was stored in.
+#[derive(Clone, Copy)]
+struct Deferred {
+    slot: usize,
+    value: Pending,
+    /// Cleared when a later value or a repeated key replaced it.
+    stands: bool,
+}
+
+/// What a result slot holds, tracked only while keys may repeat.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SlotState {
+    Empty,
+    Term,
+    Deferred,
+}
+
+/// Scratch for one fused extraction.
+struct ExtractBufs {
+    /// The result terms by slot.
+    terms: Vec<ERL_NIF_TERM>,
+    deferred: Vec<Deferred>,
+    states: Vec<SlotState>,
+}
+
+thread_local! {
+    /// Reused across calls on each scheduler thread, like `DECODE_BUFS`, and
+    /// borrowed around it: the two are never borrowed in the other order.
+    static EXTRACT_BUFS: RefCell<ExtractBufs> = const {
+        RefCell::new(ExtractBufs {
+            terms: Vec::new(),
+            deferred: Vec::new(),
+            states: Vec::new(),
+        })
+    };
+}
+
+/// Builds each result term as the extraction walk parses its value.
+struct TermSink<'env, 'bufs> {
+    env: Env<'env>,
+    input_term: ERL_NIF_TERM,
+    input: &'bufs [u8],
+    null: ERL_NIF_TERM,
+    missing: ERL_NIF_TERM,
+    bufs: &'bufs mut ExtractBufs,
+    /// The input is small enough to borrow from whatever the results hold, so
+    /// strings need not wait for the walk to end.
+    borrow_now: bool,
+    /// Keys may repeat, so a slot can be stored more than once.
+    track: bool,
+    nodes: usize,
+}
+
+impl TermSink<'_, '_> {
+    #[inline]
+    fn store(&mut self, slot: usize, term: ERL_NIF_TERM) {
+        self.bufs.terms[slot] = term;
+        if self.track {
+            self.bufs.states[slot] = SlotState::Term;
+        }
+    }
+
+    #[inline]
+    fn defer(&mut self, slot: usize, value: Pending) {
+        self.bufs.deferred.push(Deferred {
+            slot,
+            value,
+            stands: true,
+        });
+        if self.track {
+            self.bufs.states[slot] = SlotState::Deferred;
+        }
+    }
+}
+
+impl<'de> Results<'de> for TermSink<'_, '_> {
+    // Inlined into each arm of the walk that parses a value, where the
+    // variant is known and this match folds away.
+    #[inline(always)]
+    fn put(&mut self, slot: usize, value: Extracted<'de>) {
+        let env = self.env;
+        let term = match value {
+            // A string the parser never had to unescape is still in the
+            // caller's binary, so the term can point at it rather than pay a
+            // copy into a `Value` and another out of it - as long as keeping
+            // the input behind it is worth that.
+            Extracted::Str(s) if self.borrow_now => {
+                extracted_str_term(env, self.input_term, self.input, s.as_bytes(), true)
+            }
+            Extracted::Str(s) => {
+                // Integer arithmetic, as in `InputRef::offset_within`.
+                let start = (s.as_ptr() as usize).wrapping_sub(self.input.as_ptr() as usize);
+                return self.defer(
+                    slot,
+                    Pending::Str {
+                        start,
+                        len: s.len(),
+                    },
+                );
+            }
+            Extracted::Visited { root, start, end } => {
+                return self.defer(slot, Pending::Container { root, start, end });
+            }
+            Extracted::U64(n) => n.encode(env).as_c_arg(),
+            Extracted::I64(n) => n.encode(env).as_c_arg(),
+            Extracted::F64(n) => n.encode(env).as_c_arg(),
+            Extracted::BigInt(raw) => native_decode::bignum_term(env, raw).unwrap_or(self.missing),
+            Extracted::Bool(true) => atoms::r#true().as_c_arg(),
+            Extracted::Bool(false) => atoms::r#false().as_c_arg(),
+            Extracted::Null => self.null,
+            Extracted::Value(v) => value_to_term(env, &v, self.null, MAX_DEPTH, &mut self.nodes)
+                .map(|t| t.as_c_arg())
+                .unwrap_or(self.missing),
+        };
+        self.store(slot, term);
+    }
+
+    fn clear(&mut self, slot: usize) {
+        self.bufs.terms[slot] = self.missing;
+        if self.track {
+            self.bufs.states[slot] = SlotState::Empty;
+        }
+    }
+
+    fn is_set(&self, slot: usize) -> bool {
+        self.track && self.bufs.states[slot] != SlotState::Empty
+    }
+}
+
+/// Re-parses the deferred containers with copied strings, returning each
+/// one's term by root index. Containers are built before the batch knows
+/// whether it may borrow. The answer is no when their spans total under a
+/// quarter of the input, or when a duplicate key dropped members from one;
+/// selected containers never nest, so this parse covers at most the input
+/// again.
 #[cold]
 fn rebuild_copied(
     bytes: &[u8],
-    plan: &sonic_rs::extract::ExtractPlan,
-    values: &[Option<sonic_rs::extract::Extracted>],
+    deferred: &[Deferred],
     builder: &mut TermBuilder,
 ) -> Vec<ERL_NIF_TERM> {
     let mut terms = builder.roots().to_vec();
     builder.set_strings(Strings::Copy);
-    for (slot, v) in values.iter().enumerate() {
-        let Some(Extracted::Visited { root, start, end }) = v else {
+    for d in deferred.iter().filter(|d| d.stands) {
+        let Pending::Container { root, start, end } = d.value else {
             continue;
         };
-        if plan.is_repeat(slot) {
-            continue;
-        }
         // These bytes already parsed once, so this cannot fail; if it somehow
         // did, the borrowed term is still a correct value.
-        if sonic_rs::parse_into_visitor(&bytes[*start..*end], builder).is_ok() {
+        if sonic_rs::parse_into_visitor(&bytes[start..end], builder).is_ok() {
             if let Some(&term) = builder.roots().last() {
-                terms[*root] = term;
+                terms[root] = term;
             }
         }
     }
@@ -663,83 +805,127 @@ fn do_parse_get_many_nil<'a>(
     compiled: &CompiledPaths,
     nodes: &mut usize,
 ) -> Term<'a> {
+    EXTRACT_BUFS.with(|cell| {
+        let mut bufs = cell.borrow_mut();
+        let term = extract_terms(env, input_term, bytes, compiled, &mut bufs, nodes);
+        // The terms live in the environment; the handles here are dead now.
+        release(&mut bufs.terms);
+        release(&mut bufs.deferred);
+        release(&mut bufs.states);
+        term
+    })
+}
+
+/// Walks `bytes` through the compiled plan and builds the result term, with
+/// `bufs` as the call's scratch.
+fn extract_terms<'a>(
+    env: Env<'a>,
+    input_term: ERL_NIF_TERM,
+    bytes: &[u8],
+    compiled: &CompiledPaths,
+    bufs: &mut ExtractBufs,
+    nodes: &mut usize,
+) -> Term<'a> {
+    let null = compiled.null.as_c_arg();
+    let missing = compiled.missing.as_c_arg();
+    let slots = compiled.plan.slots();
+    let track = compiled.keys == Keys::Repeatable;
+    bufs.terms.clear();
+    bufs.terms.resize(slots, missing);
+    bufs.deferred.clear();
+    bufs.states.clear();
+    if track {
+        bufs.states.resize(slots, SlotState::Empty);
+    }
+
     with_term_builder::<BinaryKeys, _>(
         env,
         input_term,
         bytes,
         Strings::Borrow,
-        compiled.null.as_c_arg(),
+        null,
         Floats::Native,
         |builder| {
-            let values = match sonic_rs::extract::extract_with(
+            let mut sink = TermSink {
+                env,
+                input_term,
+                input: bytes,
+                null,
+                missing,
+                bufs,
+                borrow_now: bytes.len() <= BORROW_ANY_INPUT,
+                track,
+                nodes: 0,
+            };
+            if let Err(e) = sonic_rs::extract::extract_into(
                 bytes,
                 &compiled.plan,
                 compiled.validate,
                 compiled.keys,
                 builder,
+                &mut sink,
             ) {
-                Ok(values) => values,
-                Err(e) => return builder_error_term(env, builder, &e),
-            };
-            let null = compiled.null.as_c_arg();
-            let missing = compiled.missing.as_c_arg();
-            // A repeated path's result is its first occurrence's term, so it adds
-            // neither borrowed bytes nor work. A container that lost members to a
-            // duplicate key spans bytes no result holds, so after one, containers
-            // add nothing either.
+                return builder_error_term(env, builder, &e);
+            }
+            *nodes += sink.nodes;
+            let ExtractBufs {
+                terms,
+                deferred,
+                states,
+            } = sink.bufs;
+
+            // With repeatable keys, a deferred value stands only if it is
+            // the last thing stored in its slot.
+            if track {
+                for d in deferred.iter_mut().rev() {
+                    d.stands = states[d.slot] == SlotState::Deferred;
+                    states[d.slot] = SlotState::Term;
+                }
+            }
+            // A container that lost members to a duplicate key spans bytes no
+            // result holds, so after one, containers add nothing.
             let spans_count = !builder.dropped_members();
             let borrow = borrow_input(bytes.len(), || {
-                values
+                deferred
                     .iter()
-                    .enumerate()
-                    .filter(|&(slot, _)| !compiled.plan.is_repeat(slot))
-                    .map(|(_, v)| match v {
-                        Some(Extracted::Str(s)) => s.len(),
-                        Some(Extracted::Visited { start, end, .. }) if spans_count => end - start,
-                        _ => 0,
+                    .filter(|d| d.stands)
+                    .map(|d| match d.value {
+                        Pending::Str { len, .. } => len,
+                        Pending::Container { start, end, .. } if spans_count => end - start,
+                        Pending::Container { .. } => 0,
                     })
                     .sum()
             });
             let rebuilt = (!borrow && builder.borrowed() > 0)
-                .then(|| rebuild_copied(bytes, &compiled.plan, &values, builder));
-            // Consed from the back, so the list needs no staging buffer.
-            let mut list = make_list(env, &[]).as_c_arg();
-            for (slot, v) in values.iter().enumerate().rev() {
-                let t = match v {
-                    // A string the parser never had to unescape is still in the
-                    // caller's binary, so the term can point at it rather than
-                    // pay a copy into a `Value` and another out of it - as long
-                    // as keeping the input behind it is worth that.
-                    Some(Extracted::Str(s)) => {
-                        extracted_str_term(env, input_term, bytes, s, borrow)
-                    }
-                    Some(Extracted::Visited { root, start, end }) => {
-                        if !compiled.plan.is_repeat(slot) {
-                            *nodes += (end - start) / BYTES_PER_NODE;
+                .then(|| rebuild_copied(bytes, deferred, builder));
+            for d in deferred.iter().filter(|d| d.stands) {
+                terms[d.slot] = match d.value {
+                    Pending::Str { start, len } => {
+                        let end = start.saturating_add(len);
+                        match bytes.get(start..end) {
+                            Some(s) => extracted_str_term(env, input_term, bytes, s, borrow),
+                            None => missing,
                         }
+                    }
+                    Pending::Container { root, start, end } => {
+                        *nodes += (end - start) / BYTES_PER_NODE;
                         match &rebuilt {
-                            Some(terms) => terms[*root],
-                            None => builder.roots()[*root],
+                            Some(terms) => terms[root],
+                            None => builder.roots()[root],
                         }
                     }
-                    Some(Extracted::U64(n)) => n.encode(env).as_c_arg(),
-                    Some(Extracted::I64(n)) => n.encode(env).as_c_arg(),
-                    Some(Extracted::F64(n)) => n.encode(env).as_c_arg(),
-                    Some(Extracted::BigInt(raw)) => {
-                        native_decode::bignum_term(env, raw).unwrap_or(missing)
-                    }
-                    Some(Extracted::Bool(true)) => atoms::r#true().as_c_arg(),
-                    Some(Extracted::Bool(false)) => atoms::r#false().as_c_arg(),
-                    Some(Extracted::Value(v)) => value_to_term(env, v, null, MAX_DEPTH, nodes)
-                        .map(|t| t.as_c_arg())
-                        .unwrap_or(missing),
-                    Some(Extracted::Null) => null,
-                    None => missing,
                 };
-                // SAFETY: `t` and `list` were built in `env`.
-                list = unsafe { enif_make_list_cell(env.as_c_arg(), t, list) };
             }
-            make_tuple2(env, atoms::ok().as_c_arg(), list)
+            // A repeated path's result is its first occurrence's term, so it
+            // adds neither borrowed bytes nor work.
+            for Repeat { slot, first } in compiled.plan.repeats() {
+                terms[slot] = terms[first];
+            }
+            make_tuple2(
+                env,
+                atoms::ok().as_c_arg(),
+                make_list(env, terms).as_c_arg(),
+            )
         },
     )
 }

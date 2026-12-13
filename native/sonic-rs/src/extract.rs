@@ -3,6 +3,7 @@
 //! Plans are reused across documents. Selected values are parsed; unselected
 //! regions are parsed or structurally skipped according to [`Validate`].
 //! Repeatable keys are last-wins; [`Keys::Unique`] permits first-match early exit.
+//! Each selected value goes to a [`Results`] sink from the code that parsed it.
 //!
 //! This Torque-owned module opts back into lints disabled by the vendored crate.
 #![deny(warnings)]
@@ -146,10 +147,25 @@ impl ExtractPlan {
         self.has_aliases |= *terminal as usize != slot;
     }
 
-    /// Whether `slot`'s path repeats an earlier one, whose result it shares.
+    /// Number of result slots, one per added path.
     #[inline]
-    pub fn is_repeat(&self, slot: usize) -> bool {
-        self.result_slots[slot] != slot
+    pub fn slots(&self) -> usize {
+        self.result_slots.len()
+    }
+
+    /// Each slot whose path repeats an earlier one, with the slot of that
+    /// first occurrence. The walk fills only the first occurrence's slot.
+    pub fn repeats(&self) -> impl Iterator<Item = Repeat> + '_ {
+        let slots: &[usize] = if self.has_aliases {
+            &self.result_slots
+        } else {
+            &[]
+        };
+        slots
+            .iter()
+            .enumerate()
+            .filter(|&(slot, &first)| slot != first)
+            .map(|(slot, &first)| Repeat { slot, first })
     }
 
     /// Prepares forward array walks and releases construction slack. Extraction
@@ -233,6 +249,15 @@ impl ExtractPlan {
     }
 }
 
+/// A path that repeats an earlier one in the plan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Repeat {
+    /// The repeated path's slot.
+    pub slot: usize,
+    /// The slot of the path's first occurrence, which holds the result.
+    pub first: usize,
+}
+
 /// Extracted value. Unescaped strings may borrow the input, scalars are
 /// returned bare, and containers own their storage through `Value` unless a
 /// visitor built them.
@@ -251,13 +276,52 @@ pub enum Extracted<'de> {
     /// Containers some longer path descends into, and strings that had to be
     /// unescaped into scratch space.
     Value(Value),
-    /// A container [`extract_with`] parsed through the caller's visitor, which
+    /// A container [`extract_into`] parsed through the caller's visitor, which
     /// saw it as its `root`-th document. It spans `start..end` of the input.
     Visited {
         root: usize,
         start: usize,
         end: usize,
     },
+}
+
+/// Receives each selected value as the walk parses it.
+///
+/// The walk stores a value from the code that parsed it, which already knows
+/// the value's variant. Staging results as `Option<Extracted>` and matching on
+/// each one afterwards cost a 169-path request plan a quarter of the walk's
+/// branch mispredictions and a blocked store forward per value.
+///
+/// Only the slot of a path's first occurrence is written;
+/// [`ExtractPlan::repeats`] lists the others.
+pub trait Results<'de> {
+    /// Stores `value` in `slot`, replacing what the slot held.
+    fn put(&mut self, slot: usize, value: Extracted<'de>);
+
+    /// Empties `slot`. Called only when a key repeats under
+    /// [`Keys::Repeatable`].
+    fn clear(&mut self, slot: usize);
+
+    /// Whether `slot` holds a value. Called only when a key repeats under
+    /// [`Keys::Repeatable`].
+    fn is_set(&self, slot: usize) -> bool;
+}
+
+impl<'de> Results<'de> for Vec<Option<Extracted<'de>>> {
+    #[inline(always)]
+    fn put(&mut self, slot: usize, value: Extracted<'de>) {
+        self[slot] = Some(value);
+    }
+
+    #[inline]
+    fn clear(&mut self, slot: usize) {
+        self[slot] = None;
+    }
+
+    #[inline]
+    fn is_set(&self, slot: usize) -> bool {
+        self[slot].is_some()
+    }
 }
 
 /// Extracts every planned path in insertion order. Missing paths return `None`.
@@ -267,38 +331,33 @@ pub fn extract<'de, Input: JsonInput<'de>>(
     validate: Validate,
     keys: Keys,
 ) -> Result<Vec<Option<Extracted<'de>>>> {
-    expand(plan, extract_unique(json, plan, validate, keys, Arena)?)
+    let mut out: Vec<Option<Extracted<'de>>> = vec![None; plan.slots()];
+    walk(json, plan, validate, keys, Arena, &mut out)?;
+    for Repeat { slot, first } in plan.repeats() {
+        out[slot] = out[first].clone();
+    }
+    Ok(out)
 }
 
-/// Like [`extract`], but a selected container with no planned descendants is
-/// parsed through `visitor`, one visitor document per container, and reported
-/// as [`Extracted::Visited`]. Containers that other paths descend into are
-/// still built as `Value`s.
-pub fn extract_with<'de, Input: JsonInput<'de>, V: JsonVisitor<'de>>(
+/// Walks `json` once and hands each selected value to `out`. A selected
+/// container with no planned descendants is parsed through `visitor`, one
+/// visitor document per container, and reported as [`Extracted::Visited`].
+/// Containers that other paths descend into are still built as `Value`s.
+pub fn extract_into<'de, Input, V, O>(
     json: Input,
     plan: &ExtractPlan,
     validate: Validate,
     keys: Keys,
     visitor: &mut V,
-) -> Result<Vec<Option<Extracted<'de>>>> {
+    out: &mut O,
+) -> Result<()>
+where
+    Input: JsonInput<'de>,
+    V: JsonVisitor<'de>,
+    O: Results<'de>,
+{
     let containers = Visit { visitor, roots: 0 };
-    expand(plan, extract_unique(json, plan, validate, keys, containers)?)
-}
-
-/// Fills duplicate paths' slots from their canonical slot.
-fn expand<'de>(
-    plan: &ExtractPlan,
-    mut out: Vec<Option<Extracted<'de>>>,
-) -> Result<Vec<Option<Extracted<'de>>>> {
-    if !plan.has_aliases {
-        return Ok(out);
-    }
-    for (slot, &canonical) in plan.result_slots.iter().enumerate() {
-        if slot != canonical {
-            out[slot] = out[canonical].clone();
-        }
-    }
-    Ok(out)
+    walk(json, plan, validate, keys, containers, out)
 }
 
 /// Builds selected containers that no planned path descends into.
@@ -356,14 +415,15 @@ impl<'de, V: JsonVisitor<'de>> Containers<'de> for Visit<'_, V> {
 }
 
 /// Extracts each plan terminal once. Duplicate paths share a terminal, so only
-/// the canonical slot of each is populated; [`expand`] fills the rest.
-fn extract_unique<'de, Input: JsonInput<'de>, C: Containers<'de>>(
+/// the slot of each one's first occurrence is populated.
+fn walk<'de, Input: JsonInput<'de>, C: Containers<'de>, O: Results<'de>>(
     json: Input,
     plan: &ExtractPlan,
     validate: Validate,
     keys: Keys,
     containers: C,
-) -> Result<Vec<Option<Extracted<'de>>>> {
+    out: &mut O,
+) -> Result<()> {
     let slice = json.to_u8_slice();
     // `Value` stores offsets in `u32`, so enforce the same bound as full parsing.
     if slice.len() > u32::MAX as usize {
@@ -375,13 +435,12 @@ fn extract_unique<'de, Input: JsonInput<'de>, C: Containers<'de>>(
     let reader = Read::new(slice, false);
     let mut parser = Parser::new(reader);
 
-    let mut out: Vec<Option<Extracted<'de>>> = vec![None; plan.result_slots.len()];
     // Escaped strings share this scratch buffer. Documents without escapes do
     // not allocate it.
     let mut strbuf = Vec::new();
     let mut ex = Extractor {
         plan,
-        out: &mut out,
+        out,
         containers,
         checked: validate == Validate::Yes,
         first_wins: keys == Keys::Unique,
@@ -400,7 +459,7 @@ fn extract_unique<'de, Input: JsonInput<'de>, C: Containers<'de>>(
     if json.need_utf8_valid() {
         from_utf8(&slice[..index])?;
     }
-    Ok(out)
+    Ok(())
 }
 
 /// Plan keys a single object can track in one word.
@@ -428,9 +487,9 @@ struct Live {
     next: u32,
 }
 
-struct Extractor<'p, 'o, 'de, C> {
+struct Extractor<'p, 'o, C, O> {
     plan: &'p ExtractPlan,
-    out: &'o mut Vec<Option<Extracted<'de>>>,
+    out: &'o mut O,
     containers: C,
     checked: bool,
     first_wins: bool,
@@ -444,7 +503,7 @@ struct Extractor<'p, 'o, 'de, C> {
     live: Vec<Live>,
 }
 
-impl<'de, C: Containers<'de>> Extractor<'_, '_, 'de, C> {
+impl<'de, C: Containers<'de>, O: Results<'de>> Extractor<'_, '_, C, O> {
     /// Prepares duplicate tracking for an object whose plan node has `keys`
     /// planned keys.
     #[inline]
@@ -482,6 +541,16 @@ impl<'de, C: Containers<'de>> Extractor<'_, '_, 'de, C> {
         }
     }
 
+    /// Skips a value no path selects.
+    #[inline(always)]
+    fn skip<R: Reader<'de>>(&self, parser: &mut Parser<R>, depth: usize) -> Result<()> {
+        if self.checked {
+            parser.skip_one_value_at(true, depth).map(|_| ())
+        } else {
+            parser.skip_one_unchecked(depth)
+        }
+    }
+
     /// Handles the current parser value for one plan node. `depth` is shared by
     /// planned descent, skipped regions, and selected subtrees so extraction
     /// enforces the full parser's single nesting budget.
@@ -494,25 +563,36 @@ impl<'de, C: Containers<'de>> Extractor<'_, '_, 'de, C> {
     ) -> Result<()> {
         let n = &self.plan.nodes[node as usize];
 
-        // A terminal node needs the whole value. Resolve any longer paths from
-        // that value when one requested path prefixes another.
+        // A terminal node needs the whole value.
         if let Some(slot) = n.slot {
-            let value = match parser.skip_space_peek() {
-                Some(b'{' | b'[') if n.keys.is_empty() => {
-                    self.containers.container(parser, strbuf, depth)?
+            let slot = slot as usize;
+            if n.keys.is_empty() {
+                match parser.skip_space_peek() {
+                    Some(b'{' | b'[') => {
+                        let value = self.containers.container(parser, strbuf, depth)?;
+                        self.out.put(slot, value);
+                    }
+                    peeked => {
+                        let out = &mut *self.out;
+                        parse_scalar(parser, strbuf, peeked, |value| out.put(slot, value))?;
+                    }
                 }
-                _ => parse_value_in_place(parser, strbuf, depth)?,
-            };
+                if !self.live.is_empty() {
+                    self.activate(node);
+                }
+                return Ok(());
+            }
+            // One requested path prefixes another: resolve the longer paths
+            // from the built value. Only owned container values can have
+            // planned descendants.
+            let value = parse_value_in_place(parser, strbuf, depth)?;
             if !self.live.is_empty() {
                 self.activate(node);
             }
-            // Only owned container values can have planned descendants.
-            if !n.keys.is_empty() {
-                if let Extracted::Value(v) = &value {
-                    self.descend_value(v, node);
-                }
+            if let Extracted::Value(v) = &value {
+                self.descend_value(v, node);
             }
-            self.out[slot as usize] = Some(value);
+            self.out.put(slot, value);
             return Ok(());
         }
 
@@ -552,6 +632,7 @@ impl<'de, C: Containers<'de>> Extractor<'_, '_, 'de, C> {
         let index = plan_node.index.as_deref();
 
         let wanted = keys.len();
+        let skip_rest = self.first_wins && !self.checked;
         let mut seen = self.new_seen(wanted);
         let mut found = 0usize;
         loop {
@@ -573,7 +654,7 @@ impl<'de, C: Containers<'de>> Extractor<'_, '_, 'de, C> {
                     let already = self.mark(&mut seen, i, child);
                     if self.first_wins && already {
                         // Under the uniqueness promise, the first value already stands.
-                        parser.skip_one_value_at(self.checked, depth + 1)?;
+                        self.skip(parser, depth + 1)?;
                     } else {
                         if already {
                             // Invalidate only branches that supplied results,
@@ -585,16 +666,19 @@ impl<'de, C: Containers<'de>> Extractor<'_, '_, 'de, C> {
                         self.value(parser, strbuf, child, depth + 1)?;
                     }
                 }
-                None => {
-                    parser.skip_one_value_at(self.checked, depth + 1)?;
-                }
+                None => self.skip(parser, depth + 1)?,
             }
 
             // With no validation or keys left to find, skip the object remainder.
-            if self.first_wins && !self.checked && found == wanted {
+            if skip_rest && found == wanted {
                 return parser.skip_container(b'{', b'}');
             }
 
+            // Compact JSON puts the next key right after the comma.
+            if let Some(&[b',', b'"']) = parser.read.peek_n(2) {
+                parser.read.eat(2);
+                continue;
+            }
             match parser.skip_space() {
                 Some(b',') => match parser.skip_space() {
                     Some(b'"') => continue,
@@ -649,9 +733,7 @@ impl<'de, C: Containers<'de>> Extractor<'_, '_, 'de, C> {
                     left -= 1;
                     self.value(parser, strbuf, child, depth + 1)?
                 }
-                None => {
-                    parser.skip_one_value_at(self.checked, depth + 1)?;
-                }
+                None => self.skip(parser, depth + 1)?,
             }
             at += 1;
 
@@ -694,7 +776,7 @@ impl<'de, C: Containers<'de>> Extractor<'_, '_, 'de, C> {
                 self.plan.nodes.len()
             ];
             for (id, n) in self.plan.nodes.iter().enumerate() {
-                if n.slot.is_some_and(|slot| self.out[slot as usize].is_some()) {
+                if n.slot.is_some_and(|slot| self.out.is_set(slot as usize)) {
                     self.activate(id as u32);
                 }
             }
@@ -704,7 +786,7 @@ impl<'de, C: Containers<'de>> Extractor<'_, '_, 'de, C> {
 
     fn clear_live(&mut self, node: u32) {
         if let Some(slot) = self.plan.nodes[node as usize].slot {
-            self.out[slot as usize] = None;
+            self.out.clear(slot as usize);
         }
         let mut child = self.live[node as usize].child;
         self.live[node as usize].child = 0;
@@ -742,7 +824,7 @@ impl<'de, C: Containers<'de>> Extractor<'_, '_, 'de, C> {
     fn fill(&mut self, value: &Value, node: u32) {
         let n = &self.plan.nodes[node as usize];
         if let Some(slot) = n.slot {
-            self.out[slot as usize] = Some(Extracted::Value(value.clone()));
+            self.out.put(slot as usize, Extracted::Value(value.clone()));
         }
         if n.slot.is_some() && !self.live.is_empty() {
             self.activate(node);
@@ -786,47 +868,64 @@ fn parse_value_in_place<'de, R: Reader<'de>>(
             let _ = Arc::get_mut(&mut shared);
             Ok(Extracted::Value(parsed))
         }
+        peeked => {
+            let mut scalar = None;
+            parse_scalar(parser, strbuf, peeked, |value| scalar = Some(value))?;
+            Ok(scalar.expect("parse_scalar stores a value when it succeeds"))
+        }
+    }
+}
+
+/// Parses the scalar whose first byte the caller peeked and hands it to
+/// `store` from the arm that parsed it, so a `store` inlined here is compiled
+/// once per variant. A container's opening byte is an invalid value here.
+#[inline(always)]
+fn parse_scalar<'de, R: Reader<'de>>(
+    parser: &mut Parser<R>,
+    strbuf: &mut Vec<u8>,
+    peeked: Option<u8>,
+    store: impl FnOnce(Extracted<'de>),
+) -> Result<()> {
+    match peeked {
         Some(b'"') => {
             parser.read.eat(1);
             match parser.parse_str(strbuf)? {
                 // Borrow unescaped input; copy parser scratch before it is reused.
-                Reference::Borrowed(s) => Ok(Extracted::Str(s)),
-                Reference::Copied(s) => Ok(Extracted::Value(Value::copy_str(s))),
+                Reference::Borrowed(s) => store(Extracted::Str(s)),
+                Reference::Copied(s) => store(Extracted::Value(Value::copy_str(s))),
             }
         }
         Some(c @ b'-') | Some(c @ b'0'..=b'9') => {
             let start = parser.read.index();
             parser.read.eat(1);
-            let number = match parser.parse_number(c) {
-                Ok(number) => number,
-                Err(err) => return parser.huge_int(start, c, err).map(Extracted::BigInt),
-            };
-            match number {
-                ParserNumber::Unsigned(u) => Ok(Extracted::U64(u)),
-                ParserNumber::Signed(i) => Ok(Extracted::I64(i)),
-                ParserNumber::Float(f) => {
+            match parser.parse_number(c) {
+                Ok(ParserNumber::Unsigned(u)) => store(Extracted::U64(u)),
+                Ok(ParserNumber::Signed(i)) => store(Extracted::I64(i)),
+                Ok(ParserNumber::Float(f)) => {
                     let token = parser.read.slice_unchecked(start, parser.read.index());
                     if is_integer_token(token) {
                         // SAFETY: a number token is ASCII.
-                        Ok(Extracted::BigInt(unsafe { std::str::from_utf8_unchecked(token) }))
+                        store(Extracted::BigInt(unsafe { std::str::from_utf8_unchecked(token) }))
                     } else if f.is_finite() {
                         // Preserve negative zero across every decode path.
-                        Ok(Extracted::F64(restore_neg_zero(f, token)))
+                        store(Extracted::F64(restore_neg_zero(f, token)))
                     } else {
-                        Err(parser.error(ErrorCode::InvalidNumber))
+                        return Err(parser.error(ErrorCode::InvalidNumber));
                     }
                 }
+                Err(err) => store(Extracted::BigInt(parser.huge_int(start, c, err)?)),
             }
         }
         Some(_) => {
             let (slice, _) = parser.skip_one(true)?;
             match slice {
-                b"true" => Ok(Extracted::Bool(true)),
-                b"false" => Ok(Extracted::Bool(false)),
-                b"null" => Ok(Extracted::Null),
-                _ => Err(parser.error(ErrorCode::InvalidJsonValue)),
+                b"true" => store(Extracted::Bool(true)),
+                b"false" => store(Extracted::Bool(false)),
+                b"null" => store(Extracted::Null),
+                _ => return Err(parser.error(ErrorCode::InvalidJsonValue)),
             }
         }
-        None => Err(parser.error(ErrorCode::EofWhileParsing)),
+        None => return Err(parser.error(ErrorCode::EofWhileParsing)),
     }
+    Ok(())
 }

@@ -31,7 +31,7 @@ const RETAIN_CAP_BYTES: usize = 1 << 20;
 
 /// Empties a stack and caps its capacity. Emptying first matters: `shrink_to`
 /// cannot go below the length, and a build can leave any number of roots.
-fn release<T>(stack: &mut Vec<T>) {
+pub(crate) fn release<T>(stack: &mut Vec<T>) {
     stack.clear();
     let max = RETAIN_CAP_BYTES / std::mem::size_of::<T>();
     if stack.capacity() > max {

@@ -852,6 +852,46 @@ defmodule Torque.PointerTest do
       end
     end
 
+    # A selected container's term, and on an input past the size borrowed
+    # from unconditionally a string's, is made after the walk. A later value
+    # for the same key has to replace it whichever of the two came first.
+    test "a repeated key replaces a value whose term is made after the walk" do
+      long = String.duplicate("s", 100)
+      pad = String.duplicate("p", 5_000)
+
+      cases = [
+        {~s({"a":[1],"a":2}), ["/a"], [2]},
+        {~s({"a":2,"a":[1]}), ["/a"], [[1]]},
+        {~s({"a":[1],"a":[2]}), ["/a"], [[2]]},
+        {~s({"a":{"b":[1]},"a":{}}), ["/a/b"], [nil]},
+        {~s({"a":"#{long}","a":2}), ["/a"], [2]},
+        {~s({"a":2,"a":"#{long}"}), ["/a"], [long]},
+        {~s({"a":"#{long}","a":"other"}), ["/a"], ["other"]},
+        {~s({"a":{"b":"#{long}"},"a":{}}), ["/a/b"], [nil]},
+        {~s({"a":"#{long}","a":["#{long}"]}), ["/a", "/a"], [[long], [long]]}
+      ]
+
+      for {json, paths, expected} <- cases do
+        padded = String.replace_suffix(json, "}", ~s(,"pad":"#{pad}"}))
+
+        # Padded, the strings are copied; with the padding selected as well
+        # the results cover enough of the input to be sub-binaries of it.
+        for {json, paths, expected} <- [
+              {json, paths, expected},
+              {padded, paths, expected},
+              {padded, paths ++ ["/pad"], expected ++ [pad]}
+            ],
+            validate <- [true, false] do
+          ptrs = Torque.compile_pointers(paths, validate: validate)
+          assert {:ok, expected} == Torque.parse_get_many_nil(json, ptrs)
+
+          uniq = Torque.compile_pointers(paths, unique_keys: true, validate: validate)
+          {:ok, doc} = Torque.parse(json, unique_keys: true)
+          assert {:ok, Torque.get_many_nil(doc, uniq)} == Torque.parse_get_many_nil(json, uniq)
+        end
+      end
+    end
+
     test "unique_keys keeps the first value's fields under a repeated key" do
       json = ~s({"a":{"x":1},"a":{}})
       paths = ["/a/x", "/a"]
