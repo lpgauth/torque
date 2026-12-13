@@ -632,6 +632,7 @@ impl<'de, C: Containers<'de>, O: Results<'de>> Extractor<'_, '_, C, O> {
         let index = plan_node.index.as_deref();
 
         let wanted = keys.len();
+        let skip_rest = self.first_wins && !self.checked;
         let mut seen = self.new_seen(wanted);
         let mut found = 0usize;
         loop {
@@ -669,10 +670,15 @@ impl<'de, C: Containers<'de>, O: Results<'de>> Extractor<'_, '_, C, O> {
             }
 
             // With no validation or keys left to find, skip the object remainder.
-            if self.first_wins && !self.checked && found == wanted {
+            if skip_rest && found == wanted {
                 return parser.skip_container(b'{', b'}');
             }
 
+            // Compact JSON puts the next key right after the comma.
+            if let Some(&[b',', b'"']) = parser.read.peek_n(2) {
+                parser.read.eat(2);
+                continue;
+            }
             match parser.skip_space() {
                 Some(b',') => match parser.skip_space() {
                     Some(b'"') => continue,
