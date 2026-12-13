@@ -228,11 +228,16 @@ pub(crate) struct Pair<'de> {
     pub status: ParseStatus,
 }
 
+/// The maximum nesting depth of arrays and objects: deeper JSON returns
+/// [`ErrorCode::RecursionLimitExceeded`] instead of overflowing the stack.
+pub(crate) const MAX_ALLOWED_DEPTH: u8 = u8::MAX;
+
 pub struct Parser<R> {
     pub read: R,
     error_index: usize,   // mark the error position
     nospace_bits: u64,    // SIMD marked nospace bitmap
     nospace_start: isize, // the start position of nospace_bits
+    remaining_depth: u8,  // shared by the serde visitors and the DOM parser
     pub(crate) cfg: DeserializeCfg,
 }
 
@@ -262,8 +267,24 @@ where
             error_index: usize::MAX,
             nospace_bits: 0,
             nospace_start: -128,
+            remaining_depth: MAX_ALLOWED_DEPTH,
             cfg: DeserializeCfg::default(),
         }
+    }
+
+    /// Enters a nested array or object, failing once [`MAX_ALLOWED_DEPTH`] is reached.
+    #[inline(always)]
+    pub(crate) fn enter_nested(&mut self) -> Result<()> {
+        if self.remaining_depth == 1 {
+            return perr!(self, RecursionLimitExceeded);
+        }
+        self.remaining_depth -= 1;
+        Ok(())
+    }
+
+    #[inline(always)]
+    pub(crate) fn leave_nested(&mut self) {
+        self.remaining_depth += 1;
     }
 
     pub fn offset(&self) -> usize {
@@ -1473,7 +1494,10 @@ where
         perr!(self, EofWhileParsing)
     }
 
-    #[inline(always)]
+    // SIMD whitespace scanning has a large frame without optimizations. Avoid forcing that
+    // frame into every recursive serde visitor in debug builds; keep release inlining unchanged.
+    #[cfg_attr(debug_assertions, inline)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     pub fn skip_space(&mut self) -> Option<u8> {
         let reader = &mut self.read;
         // fast path 1: for nospace or single space
@@ -2001,7 +2025,10 @@ where
         remain: &mut usize,
         checked: bool,
     ) -> Result<()> {
-        debug_assert!(strbuf.is_empty());
+        // `parse_str` only clears the buffer before copying an escaped key, so a
+        // key parsed earlier (by the caller or an earlier sibling) can leave its
+        // bytes behind. Nothing reads them past that key's lookup.
+        strbuf.clear();
         match self.skip_space() {
             Some(b'{') => {}
             Some(peek) => return Err(self.peek_invalid_type(peek, &"a JSON object")),
