@@ -1,8 +1,8 @@
-bc9e5c4138e5501ded5765fffc8a99f4eb9d5cb1570bd1dcc7fd77a79dc2cdf1  libtorque_nif-v0.5.6-nif-2.15-aarch64-apple-darwin.so.tar.gz
-98c2564716bbcdb9cd89cd39d1feaf2f6e2af299cbb777b3883a97d8589062ab  libtorque_nif-v0.5.6-nif-2.15-aarch64-unknown-linux-gnu.so.tar.gz
-77f18de8f2295416bd6166f2c5788af2cbf9aec57367105bde6e86014bcb7e44  libtorque_nif-v0.5.6-nif-2.15-x86_64-apple-darwin--v2.so.tar.gz
-e8a6829b49a8609d10c5c8276020f8cd6a0f8d06f7c299030ebc5276b68554c9  libtorque_nif-v0.5.6-nif-2.15-x86_64-apple-darwin--v3.so.tar.gz
-59e14d9951ffca2507d061d8165561f7ec0ff44f2d7f1073a28d985c3a0ad6be  libtorque_nif-v0.5.6-nif-2.15-x86_64-apple-darwin.so.tar.gz
-5783263668b625a5ebafcb24598fde7921eb3ff7a7f9d6499ec797a901b5bc61  libtorque_nif-v0.5.6-nif-2.15-x86_64-unknown-linux-gnu--v2.so.tar.gz
-b1772a5deec501aaa6e83efedd318b5483bcf0204664dff10787d2a44ba6ef33  libtorque_nif-v0.5.6-nif-2.15-x86_64-unknown-linux-gnu--v3.so.tar.gz
-52a3f509a28ffab858abf97d9c99f01e594549784d66b30378c9561475c8ab32  libtorque_nif-v0.5.6-nif-2.15-x86_64-unknown-linux-gnu.so.tar.gz
+289c3977f9d1c0557d6243133610ffb28d827cfbfadeef864b92cb04a8579cde  libtorque_nif-v0.5.7-nif-2.15-aarch64-apple-darwin.so.tar.gz
+c21765773d4fa993f98eb1b706ecade154ca64019ef60f95c3592ed3a2d1e49e  libtorque_nif-v0.5.7-nif-2.15-aarch64-unknown-linux-gnu.so.tar.gz
+7702064ed8420f565ae51d5e7bdd2ae4aa1771985e4048e3171e2d5212cf5ca7  libtorque_nif-v0.5.7-nif-2.15-x86_64-apple-darwin--v2.so.tar.gz
+a531dba4bb93d78be2c6addc32ceeaa6ae9b4250468d94068072ab2b8df3f250  libtorque_nif-v0.5.7-nif-2.15-x86_64-apple-darwin--v3.so.tar.gz
+8de8d92b036d4072a96bd29e16c6a60d7ff4876d83483adbc9dd429b62ce9cf3  libtorque_nif-v0.5.7-nif-2.15-x86_64-apple-darwin.so.tar.gz
+3e5c4a83071db550aad987059b7ee055feb651d17921b05c6f5a6b73bf4649b9  libtorque_nif-v0.5.7-nif-2.15-x86_64-unknown-linux-gnu--v2.so.tar.gz
+caba4d93f9b9726e48078c37057693c95784be220c970ad0e27401a82be90e76  libtorque_nif-v0.5.7-nif-2.15-x86_64-unknown-linux-gnu--v3.so.tar.gz
+81ff1e1bb5bbcecb81921f5906c3ed078327710f0c14f624926393f575691d35  libtorque_nif-v0.5.7-nif-2.15-x86_64-unknown-linux-gnu.so.tar.gz
