@@ -43,6 +43,11 @@ Produces an optimised `priv/native/torque_nif.so` (typically 5-15% faster on
 JSON-heavy work than plain `-O3`). The script builds an instrumented NIF, runs
 `bench/pgo_workload.exs` to collect branch/call-frequency data, merges the raw
 `*.profraw` counters with `llvm-profdata`, then rebuilds with `-Cprofile-use`.
+The workload ends its extraction passes with a bidder's shape: four synthetic
+OpenRTB requests through a 167-path plan, mostly `unique_keys: true, validate:
+false`. Trained on the narrow plans alone that walk was 1.6% slower (x86,
+2026-12-12); at 8,000, 20,000 or 50,000 iterations the pass measured the same
+and moved decode, parse and encode by no more than run-to-run noise.
 Like any `TORQUE_BUILD` build it overwrites `priv/native/torque_nif.so`. Run
 `TORQUE_BUILD=true mix compile --force` to restore a plain build: the variable
 selects the source build, and `--force` replaces the profiled artifact even when
