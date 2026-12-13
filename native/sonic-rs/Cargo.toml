@@ -35,6 +35,8 @@
 #     each value to a caller's `Results` sink from the code that parsed it,
 #     and `ExtractPlan::repeats` lists the repeated paths, whose slots the
 #     walk leaves to the caller
+#   * `Parser::skip_one_unchecked`: an unvalidated skip that scans a string
+#     or a number in the caller's frame, for `extract`
 #   * `Read` caches the pinned input's slice pointer: resolving it through the
 #     `PinnedInput` enum stopped inlining inside the skip paths
 #   * checked `skip_string` scans with `StringBlock` like `parse_string_raw`,

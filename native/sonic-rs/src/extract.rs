@@ -541,6 +541,16 @@ impl<'de, C: Containers<'de>, O: Results<'de>> Extractor<'_, '_, C, O> {
         }
     }
 
+    /// Skips a value no path selects.
+    #[inline(always)]
+    fn skip<R: Reader<'de>>(&self, parser: &mut Parser<R>, depth: usize) -> Result<()> {
+        if self.checked {
+            parser.skip_one_value_at(true, depth).map(|_| ())
+        } else {
+            parser.skip_one_unchecked(depth)
+        }
+    }
+
     /// Handles the current parser value for one plan node. `depth` is shared by
     /// planned descent, skipped regions, and selected subtrees so extraction
     /// enforces the full parser's single nesting budget.
@@ -643,7 +653,7 @@ impl<'de, C: Containers<'de>, O: Results<'de>> Extractor<'_, '_, C, O> {
                     let already = self.mark(&mut seen, i, child);
                     if self.first_wins && already {
                         // Under the uniqueness promise, the first value already stands.
-                        parser.skip_one_value_at(self.checked, depth + 1)?;
+                        self.skip(parser, depth + 1)?;
                     } else {
                         if already {
                             // Invalidate only branches that supplied results,
@@ -655,9 +665,7 @@ impl<'de, C: Containers<'de>, O: Results<'de>> Extractor<'_, '_, C, O> {
                         self.value(parser, strbuf, child, depth + 1)?;
                     }
                 }
-                None => {
-                    parser.skip_one_value_at(self.checked, depth + 1)?;
-                }
+                None => self.skip(parser, depth + 1)?,
             }
 
             // With no validation or keys left to find, skip the object remainder.
@@ -719,9 +727,7 @@ impl<'de, C: Containers<'de>, O: Results<'de>> Extractor<'_, '_, C, O> {
                     left -= 1;
                     self.value(parser, strbuf, child, depth + 1)?
                 }
-                None => {
-                    parser.skip_one_value_at(self.checked, depth + 1)?;
-                }
+                None => self.skip(parser, depth + 1)?,
             }
             at += 1;
 
