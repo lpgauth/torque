@@ -308,6 +308,79 @@ end
 
 large_decoded_proplist = to_proplist.(to_proplist, large_decoded_json)
 
+# Small payloads (~120 B and ~280 B)
+small_payloads = [
+  {"116 B event",
+   Jason.encode!(%{
+     "id" => "evt-8f3a2c",
+     "type" => "click",
+     "ts" => 1_765_584_000_123,
+     "user" => %{"id" => 98231, "name" => "Ada"},
+     "tags" => ["a", "b"],
+     "score" => 0.87
+   })},
+  {"284 B OpenRTB",
+   Jason.encode!(%{
+     "id" => "req-5c1e9b7d",
+     "imp" => [%{"id" => "1", "bidfloor" => 0.25, "banner" => %{"w" => 320, "h" => 50}}],
+     "site" => %{"domain" => "example.com", "page" => "https://example.com/news/article-1"},
+     "device" => %{
+       "ip" => "203.0.113.7",
+       "ua" => "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)",
+       "geo" => %{"country" => "US"}
+     },
+     "tmax" => 120
+   })}
+]
+
+for {label, json} <- small_payloads do
+  term = Jason.decode!(json, keys: :atoms)
+
+  BenchGroup.set("Decode — #{label}")
+  IO.puts("=== DECODE BENCHMARK (#{byte_size(json)} bytes) ===\n")
+
+  Benchee.run(
+    %{
+      "glazer decode" => fn -> :glazer_json.decode(json, [:validate_utf8]) end,
+      "jason decode" => fn -> Jason.decode!(json) end,
+      "jiffy decode" => fn -> :jiffy.decode(json, [:return_maps]) end,
+      "otp json decode" => fn -> :json.decode(json) end,
+      "torque decode" => fn -> Torque.decode!(json) end
+    },
+    warmup: 2,
+    time: 5,
+    memory_time: 2,
+    percentiles: [50, 95, 99],
+    formatters:
+      [
+        {Benchee.Formatters.Console, percentiles: [50, 95, 99]}
+      ] ++ ci_formatters
+  )
+
+  BenchGroup.set("Encode — #{label}")
+  IO.puts("\n=== ENCODE BENCHMARK (#{byte_size(json)} bytes) ===\n")
+
+  Benchee.run(
+    %{
+      "jason encode!/1 (map, atom keys)" => fn -> Jason.encode!(term) end,
+      "jiffy encode/1 (map, atom keys)" => fn -> :jiffy.encode(term) end,
+      "otp json json:encode/1 (map, atom keys)" => fn -> :json.encode(term) end,
+      "glazer encode/2 (map, atom keys)" => fn -> :glazer_json.encode(term, [:force_utf8]) end,
+      "torque encode!/1 (map, atom keys)" => fn -> Torque.encode!(term) end
+    },
+    warmup: 2,
+    time: 5,
+    memory_time: 2,
+    percentiles: [50, 95, 99],
+    formatters:
+      [
+        {Benchee.Formatters.Console, percentiles: [50, 95, 99]}
+      ] ++ ci_formatters
+  )
+
+  IO.puts("")
+end
+
 BenchGroup.set("Decode — 1.2 KB OpenRTB")
 IO.puts("=== DECODE BENCHMARK ===\n")
 
