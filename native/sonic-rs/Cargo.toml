@@ -1,10 +1,13 @@
-# Vendored copy of sonic-rs 0.5.10 with a minimal Torque patch:
+# Vendored copy of sonic-rs 0.5.12 with a minimal Torque patch:
 #   * `JsonVisitor` made public + re-exported
 #   * `parse_into_visitor` entry added, so Torque can build Erlang terms
 #     directly during the native SIMD parse (one pass, zero-copy strings)
 #     instead of going through the slower serde path
 #   * a recursion-depth limit added to the DOM parser so deeply nested input
-#     returns an error instead of overflowing the stack and crashing the VM
+#     returns an error instead of overflowing the stack and crashing the VM.
+#     It also bounds the checked skip, which stays recursive: upstream's
+#     iterative `skip_container_checked` (0.5.11) is not taken, and its own
+#     255-level `remaining_depth` serves the serde deserializer only
 #   * a `JsonVisitor::visit_overflow_int` hook: integer-shaped tokens that
 #     overflow i64/u64 are routed to it with the raw digits (default falls
 #     back to f64), so Torque can build exact Erlang bignums during decode;
@@ -49,7 +52,7 @@
 [package]
 edition = "2021"
 name = "sonic-rs"
-version = "0.5.10"
+version = "0.5.12"
 authors = ["Volo Team <volo@cloudwego.io>"]
 build = false
 autobins = false
@@ -74,8 +77,8 @@ itoa = "1.0"
 ref-cast = "1.0"
 serde = { version = "1.0", features = ["rc", "derive"] }
 simdutf8 = "0.1"
-sonic-number = "0.1"
-sonic-simd = "0.1"
+sonic-number = "0.1.3"
+sonic-simd = "0.1.4"
 thiserror = "2.0"
 zmij = "1.0"
 
